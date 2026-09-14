@@ -1,0 +1,16 @@
+# Environment variables and secrets
+.env
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Temp audio / OS caches
+*.mp3
+*.wav

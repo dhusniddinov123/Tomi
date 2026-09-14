@@ -1,268 +1,475 @@
-# brain.py
 import os
-os.environ['no_proxy'] = 'localhost,127.0.0.1,11434' 
+os.environ['no_proxy'] = 'localhost,127.0.0.1,11434'
+
 import time
-import pyperclip
-import pyautogui
-import pygetwindow as gw
+import threading
 import subprocess
 import webbrowser
-import urllib.parse
 from datetime import datetime
 import ollama
-
+import vlc
+from yandex_music import Client
+from dotenv import load_dotenv
 
 # ==========================================
-# 1. TOOL DEFINITIONS (The Python Functions)
+# 0. CONFIGURATION & CREDENTIALS
 # ==========================================
+load_dotenv()
 
-# brain.py
+# Paste your generated OAuth token here (from get_token.py)
+YANDEX_TOKEN = os.getenv("YANDEX_TOKEN")
+
+OBSIDIAN_VAULT_PATH = os.path.expanduser(r"~\Documents\ObsidianVault")
+
+_yandex_client = None
+
+# VLC Media Engine
+_vlc_instance = vlc.Instance("--no-video", "--quiet")
+_player = _vlc_instance.media_player_new()
+
+_radio_thread = None
+_stop_radio_flag = threading.Event()
+_skip_track_flag = threading.Event()
+_current_track = None
+
+def get_yandex_client():
+    global _yandex_client
+    if _yandex_client is None:
+        if not YANDEX_TOKEN:
+            raise ValueError("YANDEX_TOKEN is not set in your .env file.")
+        client = Client(YANDEX_TOKEN).init()
+        _yandex_client = client
+    return _yandex_client
 
 
-# brain.py
+def _stream_track_url(direct_url: str):
+    """Feeds the direct HTTP stream link directly into VLC memory buffer."""
+    media = _vlc_instance.media_new(direct_url)
+    _player.set_media(media)
+    _player.play()
 
-def play_yandex_music(query: str):
-    """Launches Yandex Music, maximizes it, and clicks the search bar coordinates."""
-    appdata_path = os.environ.get('APPDATA')
-    shortcut_path = os.path.join(
-        appdata_path, 
-        "Microsoft", "Windows", "Start Menu", "Programs", "Яндекс Музыка.lnk"
-    )
-    
-    clean_query = query.lower().strip()
-    
-    if not os.path.exists(shortcut_path):
-        return "Local Yandex Music application shortcut was not found."
 
-    # 1. Launch the local app
-    print(f"\n[SYSTEM] Launching local Yandex Music app...\n")
-    subprocess.Popen(
-        f'start "" "{shortcut_path}"', 
-        shell=True, 
-        stdout=subprocess.DEVNULL, 
-        stderr=subprocess.DEVNULL
-    )
+def _playlist_worker(mode="vibe"):
+    """Background worker that streams either My Vibe radio or Favorites queue."""
+    global _current_track
+    client = get_yandex_client()
 
-    # 2. If general music is requested, we are done
-    if clean_query in ["general", "my vibe", "моя волна", "music", "музыка"]:
-        return "Successfully launched your local Yandex Music application."
-            
-    # 3. If a specific search query is given, wait and automate
-    else:
-        print(f"\n[SYSTEM] Waiting for app to load and automate search for '{query}'...\n")
-        
-        # Copy query to clipboard
-        pyperclip.copy(query)
-        
-        # Wait 4.5 seconds for the app to load
-        time.sleep(4.5)
-        
-        # Force the Yandex Music window to the foreground and Maximize it
+    while not _stop_radio_flag.is_set():
         try:
-            windows = gw.getWindowsWithTitle('Яндекс Музыка') or gw.getWindowsWithTitle('Yandex Music')
-            if windows:
-                yandex_window = windows[0]
-                
-                # Force active focus
-                pyautogui.press('alt')
-                yandex_window.restore()
-                yandex_window.activate()
-                time.sleep(0.5)
-                
-                # Maximize window to standardize search bar coordinates
-                yandex_window.maximize()
-                time.sleep(0.8)  # Wait for maximize animation
-                
-                # Calculate coordinates of the search bar (relative to top-left of the window)
-                # Usually: Left offset ~ 260px, Top offset ~ 60px
-                search_x = yandex_window.left + 400
-                search_y = yandex_window.top + 95
-                
-                # Click the search bar
-                pyautogui.click(search_x, search_y)
-                time.sleep(0.3)
-                
-                print("[SYSTEM] Successfully clicked search bar coordinates.")
-            else:
-                print("[SYSTEM] Warning: Could not find Yandex Music window.")
+            tracks_to_play = []
+
+            if mode == "vibe":
+                station = client.rotor_station_tracks('user:onyourwave')
+                if station and station.sequence:
+                    tracks_to_play = [item.track for item in station.sequence]
+            elif mode == "favorites":
+                likes = client.users_likes_tracks()
+                if likes:
+                    # Fetch full metadata for liked tracks
+                    tracks_to_play = likes.fetch_tracks()
+
+            if not tracks_to_play:
+                time.sleep(2)
+                continue
+
+            for track in tracks_to_play:
+                if _stop_radio_flag.is_set():
+                    break
+
+                _skip_track_flag.clear()
+                _current_track = track
+                track_title = f"{track.title} - {', '.join(a.name for a in track.artists)}"
+                print(f"\n[STREAMING] Now playing: {track_title}")
+
+                # Resolve direct CDN stream link
+                download_info = track.get_specific_download_info(codec='mp3', bitrate_in_kbps=192)
+                stream_url = download_info.get_direct_link()
+
+                _stream_track_url(stream_url)
+                time.sleep(1.5)
+
+                # Monitor playback until ended, stopped, or skipped
+                while not _stop_radio_flag.is_set() and not _skip_track_flag.is_set():
+                    state = _player.get_state()
+                    if state in (vlc.State.Ended, vlc.State.Error, vlc.State.Stopped):
+                        break
+                    time.sleep(0.4)
+
+                # If user called skip, stop current stream to advance immediately
+                if _skip_track_flag.is_set():
+                    _player.stop()
+
+            if mode == "favorites":
+                # Don't loop infinitely on favorites unless re-triggered
+                break
+
         except Exception as e:
-            print(f"[SYSTEM] Coordinate click failed: {str(e)}")
-        
-        # Clear any existing text in the search bar first
-        pyautogui.hotkey('ctrl', 'a')
-        pyautogui.press('backspace')
-        time.sleep(0.2)
-        
-        # Paste the query and press Enter
-        pyautogui.hotkey('ctrl', 'v')
-        time.sleep(0.3)
-        pyautogui.press('enter')
-        
-        return f"I opened Yandex Music and clicked the search bar to look up '{query}'."
-def open_website(url: str):
-    if not url.startswith("http"):
+            print(f"[STREAM ERROR] {str(e)}")
+            time.sleep(2)
+
+
+# ==========================================
+# 1. TOOL DEFINITIONS
+# ==========================================
+def play_yandex_music(query: str) -> str:
+    """Streams music directly from URLs into memory without saving files to disk."""
+    global _radio_thread, _stop_radio_flag, _current_track
+    clean_query = query.lower().strip()
+
+    try:
+        client = get_yandex_client()
+    except Exception as e:
+        return f"Authentication error: {str(e)}"
+
+    is_general = clean_query in ["general", "my vibe", "моя волна", "music", "музыка", "default"]
+
+    _stop_radio_flag.set()
+    _player.stop()
+
+    if _radio_thread and _radio_thread.is_alive():
+        _radio_thread.join(timeout=1.0)
+
+    _stop_radio_flag.clear()
+
+    if is_general:
+        _radio_thread = threading.Thread(target=_playlist_worker, args=("vibe",), daemon=True)
+        _radio_thread.start()
+        return "Started streaming your personal 'My Vibe' radio."
+
+    else:
+        try:
+            search_res = client.search(query, type_='track')
+            if not search_res.tracks or not search_res.tracks.results:
+                return f"No tracks found matching '{query}'."
+
+            track = search_res.tracks.results[0]
+            _current_track = track
+            track_title = f"{track.title} - {', '.join(a.name for a in track.artists)}"
+
+            download_info = track.get_specific_download_info(codec='mp3', bitrate_in_kbps=192)
+            stream_url = download_info.get_direct_link()
+
+            _stream_track_url(stream_url)
+            return f"Now streaming: {track_title}"
+
+        except Exception as e:
+            return f"Error streaming track: {str(e)}"
+
+
+def play_favorites() -> str:
+    """Plays tracks from the user's Liked/Favorites playlist."""
+    global _radio_thread, _stop_radio_flag
+    try:
+        get_yandex_client()
+    except Exception as e:
+        return f"Authentication error: {str(e)}"
+
+    _stop_radio_flag.set()
+    _player.stop()
+
+    if _radio_thread and _radio_thread.is_alive():
+        _radio_thread.join(timeout=1.0)
+
+    _stop_radio_flag.clear()
+    _radio_thread = threading.Thread(target=_playlist_worker, args=("favorites",), daemon=True)
+    _radio_thread.start()
+    return "Started playing your Favorites playlist."
+
+
+def next_track() -> str:
+    """Skips the currently playing track to the next song."""
+    global _skip_track_flag
+    if _player.is_playing() or _current_track:
+        _skip_track_flag.set()
+        return "Skipping to the next track."
+    return "No music is currently playing to skip."
+
+
+def like_current_track() -> str:
+    """Adds the currently playing song to Favorites/Liked songs."""
+    global _current_track
+    if not _current_track:
+        return "No track is currently playing to like."
+
+    try:
+        client = get_yandex_client()
+        client.users_likes_tracks_add(_current_track.id)
+        track_title = f"{_current_track.title} - {', '.join(a.name for a in _current_track.artists)}"
+        return f"Added '{track_title}' to your Favorites."
+    except Exception as e:
+        return f"Failed to like track: {str(e)}"
+
+
+def stop_music() -> str:
+    """Stops music streaming completely."""
+    global _stop_radio_flag, _current_track
+    _stop_radio_flag.set()
+    _current_track = None
+    _player.stop()
+    return "Music streaming stopped."
+
+
+def pause_music() -> str:
+    """Pauses or resumes current stream."""
+    if _player.is_playing():
+        _player.pause()
+        return "Music paused."
+    else:
+        _player.play()
+        return "Music resumed."
+
+def open_website(url: str) -> str:
+    """Opens a website in the default browser."""
+    if not url.startswith(("http://", "https://")):
         url = "https://" + url
     print(f"\n[SYSTEM] Opening browser to: {url}\n")
     webbrowser.open(url)
-    return f"Successfully opened {url} in your browser."
+    return f"Opened {url} in browser."
 
 
-def google_search(query: str):
+def google_search(query: str) -> str:
+    """Searches Google using the default browser."""
     print(f"\n[SYSTEM] Searching Google for: '{query}'\n")
     url = f"https://www.google.com/search?q={query}"
     webbrowser.open(url)
-    return f"Successfully searched Google for '{query}' and opened the results."
+    return f"Searched Google for '{query}'."
 
 
-def get_current_time():
-    now = datetime.now()
-    current_time = now.strftime("%Y-%m-%d %H:%M:%S")
-    print(f"\n[SYSTEM] Retrieved current date/time: {current_time}\n")
-    return f"The current date and time is {current_time}."
+def get_current_time() -> str:
+    """Returns the current date and time."""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"\n[SYSTEM] System time requested: {now}\n")
+    return f"Current local date and time is {now}."
 
 
-def open_local_app(app_name: str):
+def open_local_app(app_name: str) -> str:
+    """Launches approved local Windows applications."""
     print(f"\n[SYSTEM] Attempting to open application: {app_name}\n")
     app_name = app_name.lower().strip()
-    
-    # Mapping simple names to Windows executables
+
     app_mapping = {
         "notepad": "notepad.exe",
         "calculator": "calc.exe",
         "paint": "mspaint.exe",
         "cmd": "cmd.exe"
     }
-    
+
     if app_name in app_mapping:
         try:
-            # subprocess.Popen runs the app in the background without blocking Python
             subprocess.Popen(app_mapping[app_name])
-            return f"Successfully opened {app_name}."
+            return f"Successfully launched {app_name}."
         except Exception as e:
-            return f"Failed to open {app_name}. Error: {str(e)}"
-    else:
-        return f"Application '{app_name}' is not in my allowed list. I can only open: Notepad, Calculator, Paint, or CMD."
+            return f"Failed to launch {app_name}: {str(e)}"
+    return f"Application '{app_name}' is not in the whitelist (notepad, calculator, paint, cmd)."
 
 
-# Map the string name to the python function
+def search_obsidian_notes(query: str) -> str:
+    """Searches Markdown files inside the Obsidian vault for matching text."""
+    if not os.path.exists(OBSIDIAN_VAULT_PATH):
+        return f"Vault path '{OBSIDIAN_VAULT_PATH}' does not exist. Please configure it."
+
+    matches = []
+    query_lower = query.lower()
+
+    for root, _, files in os.walk(OBSIDIAN_VAULT_PATH):
+        for file in files:
+            if file.endswith(".md"):
+                full_path = os.path.join(root, file)
+                rel_path = os.path.relpath(full_path, OBSIDIAN_VAULT_PATH)
+                try:
+                    with open(full_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        content = f.read()
+                        if query_lower in file.lower() or query_lower in content.lower():
+                            matches.append(rel_path)
+                except Exception:
+                    continue
+
+    if not matches:
+        return f"No notes found matching '{query}'."
+    return "Found matching notes:\n" + "\n".join(f"- {m}" for m in matches[:10])
+
+
+def read_obsidian_note(note_rel_path: str) -> str:
+    """Reads the contents of a specific Obsidian note file."""
+    full_path = os.path.join(OBSIDIAN_VAULT_PATH, note_rel_path)
+    if not os.path.exists(full_path):
+        return f"Note '{note_rel_path}' not found."
+    try:
+        with open(full_path, 'r', encoding='utf-8', errors='ignore') as f:
+            return f.read()[:3000]
+    except Exception as e:
+        return f"Failed to read note: {str(e)}"
+
+
+# Map strings to executable functions
 tools_map = {
+'play_yandex_music': play_yandex_music,
+    'play_favorites': play_favorites,
+    'next_track': next_track,
+    'like_current_track': like_current_track,
+    'stop_music': stop_music,
+    'pause_music': pause_music,
     'open_website': open_website,
     'google_search': google_search,
     'get_current_time': get_current_time,
     'open_local_app': open_local_app,
-    'play_yandex_music': play_yandex_music
+    'search_obsidian_notes': search_obsidian_notes,
+    'read_obsidian_note': read_obsidian_note
 }
 
 
 # ==========================================
-# 2. CORE BRAIN CLASS
+# 2. ASSISTANT BRAIN
 # ==========================================
 
 class AssistantBrain:
-    def __init__(self):
-        self.model = "llama3.1"
+    def __init__(self, model: str = "llama3.1"):
+        self.model = model
         self.messages = [
             {
-                "role": "system", 
+                "role": "system",
                 "content": (
-                    "You are Tomi, a personal assistant running locally. "
-                    "You are primarily a conversational partner, but you must use tools when requested. "
-                    "CRITICAL RULES:\n"
-                    "1. If the user asks to play music, play a song, or play an artist, you MUST use the 'play_yandex_music' tool.\n"
-                    "2. If the user is just saying hello or chatting, do NOT use any tools. Just reply directly."
+                    "You are Tomi, a private desktop assistant running locally on Windows. "
+                    "You control Yandex Music for all music streaming. You do NOT use Spotify. "
+                    "When a tool completes, reply in direct natural conversational English. "
+                    "NEVER output raw JSON brackets or function call schemas to the user."
                 )
             }
         ]
-        
-        # Define the schemas for all 4 tools
+
         self.tools = [
             {
                 'type': 'function',
                 'function': {
                     'name': 'play_yandex_music',
-                    'description': (
-                        "Play music on Yandex Music. Use this whenever the user wants to listen to music, "
-                        "a song, or an artist."
-                    ),
+                    'description': "Stream music directly in background. Use when user wants to play music, a song, or 'My Vibe'.",
                     'parameters': {
                         'type': 'object',
                         'properties': {
                             'query': {
-                                'type': 'string', 
-                                'description': (
-                                    "The name of the song or artist to play. "
-                                    "If the user wants general music, 'My Vibe', or didn't specify a song, "
-                                    "you MUST pass the value 'general'."
-                                )
-                            },
+                                'type': 'string',
+                                'description': "The song or artist name. If general music or 'My Vibe', pass 'general'."
+                            }
                         },
-                        'required': ['query'],  # Made required to help the model process it easier
-                    },
-                },
+                        'required': ['query']
+                    }
+                }
+            },
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'stop_music',
+                    'description': 'Stop playing music completely.',
+                    'parameters': {'type': 'object', 'properties': {}}
+                }
+            },
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'play_favorites',
+                    'description': 'Play the user\'s personal Favorites or Liked Songs playlist.',
+                    'parameters': {'type': 'object', 'properties': {}}
+                }
+            },
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'next_track',
+                    'description': 'Skip to the next song in the queue or radio.',
+                    'parameters': {'type': 'object', 'properties': {}}
+                }
+            },
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'like_current_track',
+                    'description': 'Like or add the currently playing song to Favorites.',
+                    'parameters': {'type': 'object', 'properties': {}}
+                }
             },
             {
                 'type': 'function',
                 'function': {
                     'name': 'open_website',
-                    'description': 'Open a specific website or URL in the default browser.',
+                    'description': 'Open a specific URL in the default browser.',
                     'parameters': {
                         'type': 'object',
                         'properties': {
-                            'url': {'type': 'string', 'description': 'The web address (URL) to open.'},
+                            'url': {'type': 'string', 'description': 'The complete URL to open.'}
                         },
-                        'required': ['url'],
-                    },
-                },
+                        'required': ['url']
+                    }
+                }
             },
             {
                 'type': 'function',
                 'function': {
                     'name': 'google_search',
-                    'description': (
-                        "Search Google ONLY when the user explicitly asks to 'search', 'lookup', "
-                        "or 'find information on the web'. Do NOT use this for normal conversation or greetings."
-                        ),
+                    'description': 'Search Google when explicit web research or queries are requested.',
                     'parameters': {
                         'type': 'object',
                         'properties': {
-                            'query': {'type': 'string', 'description': 'The specific search query.'},
+                            'query': {'type': 'string', 'description': 'The query text to search.'}
                         },
-                        'required': ['query'],
-                    },
-                },
+                        'required': ['query']
+                    }
+                }
             },
             {
                 'type': 'function',
                 'function': {
                     'name': 'get_current_time',
-                    'description': 'Get the current local date and time from the computer system.',
-                    'parameters': {
-                        'type': 'object',
-                        'properties': {},
-                    },
-                },
+                    'description': 'Get the current local date and time.',
+                    'parameters': {'type': 'object', 'properties': {}}
+                }
             },
             {
                 'type': 'function',
                 'function': {
                     'name': 'open_local_app',
-                    'description': 'Open a local Windows application on the computer.',
+                    'description': 'Open an approved local Windows application (notepad, calculator, paint, cmd).',
                     'parameters': {
                         'type': 'object',
                         'properties': {
-                            'app_name': {
-                                'type': 'string', 
-                                'description': 'The name of the application to open. Allowed: notepad, calculator, paint, cmd.'
-                            },
+                            'app_name': {'type': 'string', 'description': 'Name of the app.'}
                         },
-                        'required': ['app_name'],
-                    },
-                },
+                        'required': ['app_name']
+                    }
+                }
+            },
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'search_obsidian_notes',
+                    'description': 'Search local Obsidian vault Markdown files by query.',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'query': {'type': 'string', 'description': 'Topic or keyword to find in notes.'}
+                        },
+                        'required': ['query']
+                    }
+                }
+            },
+            {
+                'type': 'function',
+                'function': {
+                    'name': 'read_obsidian_note',
+                    'description': 'Read the raw Markdown content of a specific note path returned by search_obsidian_notes.',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'note_rel_path': {'type': 'string', 'description': 'Relative file path to the note.'}
+                        },
+                        'required': ['note_rel_path']
+                    }
+                }
             }
         ]
 
-    def generate_response(self, user_input):
+    def generate_response(self, user_input: str) -> str:
         self.messages.append({"role": "user", "content": user_input})
+
         try:
             response = ollama.chat(
                 model=self.model,
@@ -270,48 +477,53 @@ class AssistantBrain:
                 tools=self.tools
             )
         except Exception as e:
-            return f"Error talking to Ollama: {str(e)}"
-        
-        # Check if a tool needs to be executed
-        if 'tool_calls' in response['message'] and response['message']['tool_calls']:
-            for tool in response['message']['tool_calls']:
-                function_name = tool['function']['name']
-                arguments = tool['function']['arguments']
-                
-                print(f"\n[DEBUG] Tomi is attempting to call tool: '{function_name}' with args: {arguments}")
-                
-                if function_name in tools_map:
-                    # Execute the mapped function
-                    try:
-                        tool_result = tools_map[function_name](**arguments)
-                        
-                        # Feed the result back to the model
-                        self.messages.append(response['message'])
-                        self.messages.append({
-                            'role': 'tool',
-                            'content': str(tool_result),
-                            'name': function_name
-                        })
-                        
-                        # Generate final response
-                        final_response = ollama.chat(model=self.model, messages=self.messages)
-                        reply = final_response['message']['content']
-                        
-                        if not reply:
-                            reply = f"I executed the tool '{function_name}' successfully."
-                            
-                        self.messages.append({"role": "assistant", "content": reply})
-                        return reply
-                    except Exception as e:
-                        return f"Error executing tool '{function_name}': {str(e)}"
-                else:
-                    return f"I tried to call the tool '{function_name}', but it has not been registered in my tools list."
-        else:
-            reply = response['message']['content']
-            if not reply:
-                reply = "I'm sorry, I received an empty response from my local model."
+            return f"Ollama connection error: {str(e)}"
+
+        message = response.get('message', {})
+        tool_calls = message.get('tool_calls', [])
+
+        if not tool_calls:
+            reply = message.get('content') or "I have processed your request."
             self.messages.append({"role": "assistant", "content": reply})
             return reply
 
-        # absolute safety fallback
-        return "I encountered an unexpected state and could not generate a response."
+        self.messages.append(message)
+
+        for tool in tool_calls:
+            function_name = tool['function']['name']
+            arguments = tool['function'].get('arguments', {})
+
+            print(f"\n[TOOL EXEC] Invoking '{function_name}' with {arguments}")
+
+            if function_name in tools_map:
+                try:
+                    tool_result = tools_map[function_name](**arguments)
+                except Exception as e:
+                    tool_result = f"Error executing {function_name}: {str(e)}"
+            else:
+                tool_result = f"Tool '{function_name}' is not registered."
+
+            print(f"[TOOL RESULT] {tool_result}\n")
+
+            self.messages.append({
+                'role': 'tool',
+                'content': str(tool_result),
+                'name': function_name
+            })
+
+        try:
+            final_response = ollama.chat(
+                model=self.model,
+                messages=self.messages
+            )
+            final_reply = final_response.get('message', {}).get('content', '')
+            
+            if final_reply.strip().startswith("{") and "name" in final_reply:
+                final_reply = "Started streaming playback."
+            elif not final_reply:
+                final_reply = "Action completed."
+
+            self.messages.append({"role": "assistant", "content": final_reply})
+            return final_reply
+        except Exception as e:
+            return f"Error retrieving final response: {str(e)}"
